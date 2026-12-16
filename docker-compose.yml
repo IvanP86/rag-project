@@ -1,0 +1,32 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+      LLM_MODEL: ${LLM_MODEL:-qwen3.5:4b-q8_0}
+      EMBED_MODEL: ${EMBED_MODEL:-giga-embeddings-0826-480m-q8}
+      DOCS_DIR: /app/docs
+      LOG_DIR: /app/logs
+      CHROMA_PERSIST_DIR: /app/chroma
+      CHUNK_SIZE: ${CHUNK_SIZE:-384}
+      CHUNK_OVERLAP: ${CHUNK_OVERLAP:-64}
+      TOP_K: ${TOP_K:-5}
+      MAX_TOKENS: ${MAX_TOKENS:-512}
+      MAX_QUERY_TOKENS: ${MAX_QUERY_TOKENS:-8000}
+      QUERY_OVERLAP: ${QUERY_OVERLAP:-128}
+      EMBED_BATCH_SIZE: ${EMBED_BATCH_SIZE:-32}
+      REQUEST_TIMEOUT_SECONDS: ${REQUEST_TIMEOUT_SECONDS:-295}
+      INDEX_TIMEOUT_SECONDS: ${INDEX_TIMEOUT_SECONDS:-600}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./rag/docs:/app/docs:ro
+      - ./logs:/app/logs
+      - ./chroma:/app/chroma
+      - ./HISTORY.md:/app/HISTORY.md
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

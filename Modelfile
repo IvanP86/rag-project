@@ -1,0 +1,1 @@
+﻿FROM ./giga-embeddings-0826-480m-q8_0.gguf
