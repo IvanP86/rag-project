@@ -7,12 +7,17 @@ import time
 from typing import Any
 
 import chromadb
+from nltk.stem.snowball import SnowballStemmer
+from rank_bm25 import BM25Okapi
 import tiktoken
 from openai import OpenAI
 
 import settings
 
 LOGGER = logging.getLogger(__name__)
+_TOKEN_PATTERN = re.compile(r"[а-яё]+|[a-z0-9]+")
+_RUSSIAN_TOKEN_PATTERN = re.compile(r"[а-яё]+")
+_RUSSIAN_STEMMER = SnowballStemmer("russian")
 SYSTEM_PROMPT = f"""Ты отвечаешь на вопросы только по переданному контексту документов.
 Пиши по-русски. Не добавляй сведения, которых нет в контексте.
 Если контекст не содержит ответа, ответь ровно: «{settings.NO_ANSWER}».
@@ -24,6 +29,10 @@ class RagService:
 
     def __init__(self) -> None:
         self.encoder = tiktoken.get_encoding("cl100k_base")
+        self.bm25_index: BM25Okapi | None = None
+        self.bm25_ids: list[str] = []
+        self.bm25_documents: list[str] = []
+        self.bm25_metadatas: list[dict[str, Any]] = []
         self.client = OpenAI(
             base_url=settings.LLM_BASE_URL.rstrip("/"),
             api_key="ollama",
@@ -75,8 +84,11 @@ class RagService:
                     {"file": chunk[1], "content_hash": chunk[3]} for chunk in batch
                 ],
             )
+        if settings.SEARCH_MODE == "hybrid":
+            self._rebuild_bm25_index()
         LOGGER.info(
-            "Индексация завершена: документов с чанками %d, обновлено чанков %d, удалено %d",
+            "Индексация завершена: режим %s, документов с чанками %d, обновлено чанков %d, удалено %d",
+            settings.SEARCH_MODE,
             len({chunk[1] for chunk in chunks}),
             len(changed),
             len(stale_ids),
@@ -190,35 +202,134 @@ class RagService:
         return [item.embedding for item in response.data]
 
     def _search(self, query: str, deadline: float) -> list[dict[str, Any]]:
-        if not self.collection.count():
+        count = self.collection.count()
+        if not count:
             return []
         embedding = self._embed([query], self._remaining(deadline))[0]
+        candidate_count = min(settings.SEARCH_CANDIDATES, count)
         result = self.collection.query(
             query_embeddings=[embedding],
-            n_results=settings.TOP_K,
+            n_results=(
+                candidate_count if settings.SEARCH_MODE == "hybrid" else settings.TOP_K
+            ),
             include=["documents", "metadatas", "distances"],
         )
         documents = result["documents"][0]
         metadatas = result["metadatas"][0]
         distances = result["distances"][0]
-        return [
+        vector_candidates = [
             {
+                "id": chunk_id,
                 "file": metadata["file"],
                 "text": document,
                 "score": 1.0 - distance,
                 "distance": distance,
             }
-            for document, metadata, distance in zip(documents, metadatas, distances)
+            for chunk_id, document, metadata, distance in zip(
+                result["ids"][0], documents, metadatas, distances
+            )
         ]
+        if settings.SEARCH_MODE == "simple":
+            return vector_candidates
+        return self._rrf_fuse(
+            vector_candidates,
+            self._bm25_candidates(query, candidate_count),
+            settings.TOP_K,
+            settings.RRF_K,
+        )
+
+    def _rebuild_bm25_index(self) -> None:
+        """Build the lexical index from exactly the chunks stored in Chroma."""
+        stored = self.collection.get(include=["documents", "metadatas"])
+        self.bm25_ids = stored["ids"]
+        self.bm25_documents = stored["documents"] or []
+        self.bm25_metadatas = stored["metadatas"] or []
+        tokenized_documents = [
+            self._tokenize_bm25(document) for document in self.bm25_documents
+        ]
+        self.bm25_index = (
+            BM25Okapi(tokenized_documents)
+            if tokenized_documents and any(tokenized_documents)
+            else None
+        )
+        LOGGER.info("BM25-индекс построен: чанков %d", len(self.bm25_ids))
+
+    def _bm25_candidates(
+        self, query: str, limit: int
+    ) -> list[dict[str, Any]]:
+        """Return the highest-scoring lexical candidates with nonzero matches."""
+        if self.bm25_index is None:
+            return []
+        query_tokens = self._tokenize_bm25(query)
+        if not query_tokens:
+            return []
+        scores = self.bm25_index.get_scores(query_tokens)
+        ranked_indexes = sorted(
+            range(len(scores)), key=lambda index: scores[index], reverse=True
+        )
+        candidates = []
+        for index in ranked_indexes:
+            if scores[index] <= 0 or len(candidates) >= limit:
+                break
+            candidates.append(
+                {
+                    "id": self.bm25_ids[index],
+                    "file": self.bm25_metadatas[index]["file"],
+                    "text": self.bm25_documents[index],
+                    "score": float(scores[index]),
+                }
+            )
+        return candidates
+
+    @staticmethod
+    def _tokenize_bm25(text: str) -> list[str]:
+        """Stem Russian words locally; retain Latin identifiers and numbers."""
+        tokens = _TOKEN_PATTERN.findall(text.lower().replace("ё", "е"))
+        return [
+            _RUSSIAN_STEMMER.stem(token)
+            if _RUSSIAN_TOKEN_PATTERN.fullmatch(token)
+            else token
+            for token in tokens
+        ]
+
+    @staticmethod
+    def _rrf_fuse(
+        vector_candidates: list[dict[str, Any]],
+        bm25_candidates: list[dict[str, Any]],
+        top_k: int,
+        rrf_k: int = 60,
+    ) -> list[dict[str, Any]]:
+        """Fuse ranked lists using one-based Reciprocal Rank Fusion positions."""
+        fused: dict[str, dict[str, Any]] = {}
+        for candidates in (vector_candidates, bm25_candidates):
+            seen: set[str] = set()
+            for rank, candidate in enumerate(candidates, start=1):
+                chunk_id = candidate["id"]
+                if chunk_id in seen:
+                    continue
+                seen.add(chunk_id)
+                item = fused.setdefault(
+                    chunk_id,
+                    {
+                        "id": chunk_id,
+                        "file": candidate["file"],
+                        "text": candidate["text"],
+                        "score": 0.0,
+                    },
+                )
+                item["score"] += 1.0 / (rrf_k + rank)
+        return sorted(
+            fused.values(), key=lambda item: item["score"], reverse=True
+        )[:top_k]
 
     @staticmethod
     def _merge_matches(
         matches_by_part: list[list[dict[str, Any]]],
     ) -> list[dict[str, Any]]:
-        best_by_chunk: dict[tuple[str, str], dict[str, Any]] = {}
+        best_by_chunk: dict[str, dict[str, Any]] = {}
         for matches in matches_by_part:
             for match in matches:
-                key = (match["file"], match["text"])
+                key = match["id"]
                 if key not in best_by_chunk or match["score"] > best_by_chunk[key]["score"]:
                     best_by_chunk[key] = match
         return sorted(

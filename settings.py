@@ -24,6 +24,9 @@ QUERY_OVERLAP = int(os.getenv("QUERY_OVERLAP", "128"))
 EMBED_BATCH_SIZE = int(os.getenv("EMBED_BATCH_SIZE", "32"))
 REQUEST_TIMEOUT_SECONDS = int(os.getenv("REQUEST_TIMEOUT_SECONDS", "295"))
 INDEX_TIMEOUT_SECONDS = int(os.getenv("INDEX_TIMEOUT_SECONDS", "600"))
+SEARCH_MODE = os.getenv("SEARCH_MODE", "simple").strip().lower()
+SEARCH_CANDIDATES = int(os.getenv("SEARCH_CANDIDATES", "20"))
+RRF_K = int(os.getenv("RRF_K", "60"))
 
 SUPPORTED_EXTENSIONS = {".md", ".txt", ".csv", ".json", ".yaml", ".yml"}
 
@@ -37,10 +40,14 @@ def validate_settings() -> None:
     ]
     if missing:
         raise ValueError(f"Заполните обязательные переменные окружения: {', '.join(missing)}")
+    if SEARCH_MODE not in {"simple", "hybrid"}:
+        raise ValueError("SEARCH_MODE должен быть simple или hybrid")
     if CHUNK_SIZE <= 0 or CHUNK_OVERLAP < 0 or CHUNK_OVERLAP >= CHUNK_SIZE:
         raise ValueError("CHUNK_SIZE должен быть больше CHUNK_OVERLAP, а CHUNK_OVERLAP неотрицателен")
     if (
         TOP_K <= 0
+        or SEARCH_CANDIDATES <= 0
+        or RRF_K <= 0
         or MAX_TOKENS <= 0
         or MAX_QUERY_TOKENS <= 0
         or QUERY_OVERLAP < 0

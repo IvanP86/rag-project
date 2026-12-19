@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY main.py rag_service.py settings.py ./
 COPY HISTORY.md ./
 COPY static ./static
+COPY tests ./tests
 
 EXPOSE 8000
 

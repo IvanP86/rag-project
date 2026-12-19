@@ -1,6 +1,8 @@
 chromadb>=0.5,<2
 fastapi>=0.110,<1
+nltk>=3.8,<4
 openai>=1.30,<3
 python-dotenv>=1,<2
+rank-bm25>=0.2,<1
 tiktoken>=0.7,<1
 uvicorn[standard]>=0.27,<1
