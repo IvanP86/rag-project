@@ -9,9 +9,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import Body, FastAPI, Request
+from fastapi import Body, FastAPI, Query, Request
 from openai import APITimeoutError, OpenAIError
-from starlette.responses import FileResponse, PlainTextResponse
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 
 import settings
 from rag_service import RagService, SYSTEM_PROMPT
@@ -86,17 +86,37 @@ def health() -> str:
     return "ok"
 
 
+@app.get("/capabilities")
+def capabilities(request: Request) -> JSONResponse:
+    """Report search modes available to the browser UI."""
+    service: RagService = request.app.state.rag_service
+    return JSONResponse(
+        {
+            "default_search_mode": settings.SEARCH_MODE,
+            "reranker_available": service.reranker_available,
+        }
+    )
+
+
 @app.post("/ask", response_class=PlainTextResponse)
 def ask(
     request: Request,
     question: Annotated[str, Body(media_type="text/plain")],
+    search_mode: str = Query(default=settings.SEARCH_MODE),
 ) -> PlainTextResponse:
     """Return a Russian answer grounded in the indexed documents."""
     if not question.strip():
         return PlainTextResponse("Вопрос не должен быть пустым", status_code=400)
+    if search_mode not in settings.SEARCH_MODES:
+        return PlainTextResponse("Неизвестный режим поиска", status_code=400)
     service: RagService = request.app.state.rag_service
+    if search_mode == "hybrid_rerank" and not service.reranker_available:
+        return PlainTextResponse(
+            "Реранкер недоступен: проверьте настройку и локальную модель",
+            status_code=503,
+        )
     try:
-        answer, queries, found, prompts = service.answer(question)
+        answer, queries, found, prompts = service.answer(question, search_mode)
         _record_request(question, queries, found, answer, prompts)
         return PlainTextResponse(answer, media_type="text/plain; charset=utf-8")
     except (TimeoutError, APITimeoutError) as error:

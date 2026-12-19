@@ -1,0 +1,11 @@
+.git
+.env
+.venv
+__pycache__
+*.py[cod]
+/models
+/chroma
+/chroma_db
+/logs
+/rag/docs
+/rag/eval_results

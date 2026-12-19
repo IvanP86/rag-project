@@ -56,7 +56,23 @@
       resize: vertical;
     }
 
+    select {
+      box-sizing: border-box;
+      width: 100%;
+      padding: 11px 12px;
+      border: 1px solid #c8d0dd;
+      border-radius: 10px;
+      color: inherit;
+      background: #fff;
+      font: inherit;
+    }
+
     textarea:focus {
+      border-color: #315fce;
+      outline: 3px solid rgb(49 95 206 / 16%);
+    }
+
+    select:focus {
       border-color: #315fce;
       outline: 3px solid rgb(49 95 206 / 16%);
     }
@@ -116,6 +132,14 @@
     <p>Задайте вопрос — приложение найдёт подходящие фрагменты и ответит по документам.</p>
 
     <form id="ask-form">
+      <label for="search-mode">Режим поиска</label>
+      <select id="search-mode" name="search-mode">
+        <option value="simple">Простой — векторный поиск</option>
+        <option value="hybrid">Гибридный — векторный + BM25</option>
+        <option value="hybrid_rerank">Гибридный — с реранкером</option>
+      </select>
+      <p id="search-mode-description">Для каждого вопроса режим выбирается отдельно.</p>
+
       <label for="question">Ваш вопрос</label>
       <textarea id="question" name="question" placeholder="Например: какие значения постоянных актуальны в редакции 2022 года?" required></textarea>
       <button id="submit" type="submit">Получить ответ</button>
@@ -131,12 +155,48 @@
 
   <script>
     const form = document.querySelector("#ask-form");
+    const searchModeField = document.querySelector("#search-mode");
+    const searchModeDescription = document.querySelector("#search-mode-description");
     const questionField = document.querySelector("#question");
     const submitButton = document.querySelector("#submit");
     const status = document.querySelector("#status");
     const error = document.querySelector("#error");
     const result = document.querySelector("#result");
     const answer = document.querySelector("#answer");
+
+    const modeDescriptions = {
+      simple: "Ищет фрагменты только векторным поиском.",
+      hybrid: "Объединяет векторный поиск и BM25 без реранкера.",
+      hybrid_rerank: "Объединяет векторный поиск и BM25, затем ранжирует кандидаты реранкером.",
+    };
+
+    function updateModeDescription() {
+      searchModeDescription.textContent = modeDescriptions[searchModeField.value];
+    }
+
+    searchModeField.addEventListener("change", updateModeDescription);
+
+    async function loadCapabilities() {
+      const response = await fetch("/capabilities");
+      if (!response.ok) {
+        throw new Error(`Не удалось загрузить режимы поиска (${response.status})`);
+      }
+      const capabilities = await response.json();
+      const rerankerOption = searchModeField.querySelector('[value="hybrid_rerank"]');
+      if (!capabilities.reranker_available) {
+        rerankerOption.disabled = true;
+        rerankerOption.textContent += " — модель не настроена";
+      }
+      if (modeDescriptions[capabilities.default_search_mode]) {
+        searchModeField.value = capabilities.default_search_mode;
+      }
+      updateModeDescription();
+    }
+
+    loadCapabilities().catch((loadError) => {
+      error.textContent = loadError.message || "Не удалось загрузить режимы поиска.";
+      error.hidden = false;
+    });
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -152,7 +212,8 @@
       result.hidden = true;
 
       try {
-        const response = await fetch("/ask", {
+        const parameters = new URLSearchParams({ search_mode: searchModeField.value });
+        const response = await fetch(`/ask?${parameters}`, {
           method: "POST",
           headers: { "Content-Type": "text/plain; charset=utf-8" },
           body: question,

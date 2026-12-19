@@ -15,6 +15,7 @@ import tiktoken
 from openai import OpenAI
 
 import settings
+from reranker import CrossEncoderReranker
 
 LOGGER = logging.getLogger(__name__)
 _TOKEN_PATTERN = re.compile(r"[а-яё]+|[a-z0-9]+")
@@ -37,6 +38,15 @@ class RagService:
         self.bm25_ids: list[str] = []
         self.bm25_documents: list[str] = []
         self.bm25_metadatas: list[dict[str, Any]] = []
+        self.reranker: CrossEncoderReranker | None = (
+            CrossEncoderReranker(
+                settings.RERANKER_MODEL_PATH,
+                settings.RERANKER_BATCH_SIZE,
+                settings.RERANKER_MAX_LENGTH,
+            )
+            if settings.RERANKER_ENABLED
+            else None
+        )
         self.client = OpenAI(
             base_url=settings.LLM_BASE_URL.rstrip("/"),
             api_key="ollama",
@@ -106,8 +116,7 @@ class RagService:
                     {"file": chunk[1], "content_hash": chunk[3]} for chunk in batch
                 ],
             )
-        if settings.SEARCH_MODE == "hybrid":
-            self._rebuild_bm25_index()
+        self._rebuild_bm25_index()
         LOGGER.info(
             "Индексация завершена: режим %s, документов с чанками %d, обновлено чанков %d, удалено %d",
             settings.SEARCH_MODE,
@@ -117,9 +126,15 @@ class RagService:
         )
 
     def answer(
-        self, question: str
+        self, question: str, search_mode: str | None = None
     ) -> tuple[str, list[str], list[dict[str, Any]], list[str]]:
         """Search each bounded query segment and generate a grounded answer."""
+        selected_search_mode = search_mode or settings.SEARCH_MODE
+        if selected_search_mode not in settings.SEARCH_MODES:
+            raise ValueError(f"Неизвестный режим поиска: {selected_search_mode}")
+        if selected_search_mode == "hybrid_rerank" and not self.reranker:
+            raise ValueError("Реранкер не включён или его локальная модель недоступна")
+
         deadline = time.monotonic() + settings.REQUEST_TIMEOUT_SECONDS
         query_parts = self._split_query(question)
         answer_question = question
@@ -131,7 +146,8 @@ class RagService:
             search_queries = [search_focus, *query_parts]
             primary_limit = max(1, settings.TOP_K // 2)
         matches_by_part = [
-            self._search(part, deadline) for part in search_queries
+            self._search(part, deadline, selected_search_mode)
+            for part in search_queries
         ]
         found = self._merge_matches(matches_by_part, primary_limit=primary_limit)
         context = "\n\n".join(
@@ -325,16 +341,33 @@ class RagService:
         )
         return [item.embedding for item in response.data]
 
-    def _search(self, query: str, deadline: float) -> list[dict[str, Any]]:
+    @property
+    def reranker_available(self) -> bool:
+        """Whether the configured local reranker can be selected in the UI."""
+        return self.reranker is not None
+
+    def _search(
+        self, query: str, deadline: float, search_mode: str
+    ) -> list[dict[str, Any]]:
         count = self.collection.count()
         if not count:
             return []
         embedding = self._embed([query], self._remaining(deadline))[0]
-        candidate_count = min(settings.SEARCH_CANDIDATES, count)
+        use_reranker = search_mode == "hybrid_rerank"
+        use_hybrid = search_mode in {"hybrid", "hybrid_rerank"}
+        reranker = self.reranker if use_reranker else None
+        if use_reranker and reranker is None:
+            raise ValueError("Реранкер не включён или его локальная модель недоступна")
+        candidate_count = settings.SEARCH_CANDIDATES
+        if use_reranker:
+            candidate_count = max(candidate_count, settings.RERANKER_CANDIDATES)
+        candidate_count = min(candidate_count, count)
         result = self.collection.query(
             query_embeddings=[embedding],
             n_results=(
-                candidate_count if settings.SEARCH_MODE == "hybrid" else settings.TOP_K
+                candidate_count
+                if use_hybrid
+                else settings.TOP_K
             ),
             include=["documents", "metadatas", "distances"],
         )
@@ -353,14 +386,31 @@ class RagService:
                 result["ids"][0], documents, metadatas, distances
             )
         ]
-        if settings.SEARCH_MODE == "simple":
-            return vector_candidates
-        return self._rrf_fuse(
-            vector_candidates,
-            self._bm25_candidates(query, candidate_count),
-            settings.TOP_K,
-            settings.RRF_K,
-        )
+        if not use_hybrid:
+            candidates = vector_candidates
+        else:
+            candidates = self._rrf_fuse(
+                vector_candidates,
+                self._bm25_candidates(query, candidate_count),
+                (
+                    settings.RERANKER_CANDIDATES
+                    if use_reranker
+                    else settings.TOP_K
+                ),
+                settings.RRF_K,
+            )
+        if reranker is not None:
+            rerank_query = self._search_focus_question(query)
+            query_tokens = self.encoder.encode(
+                rerank_query,
+                disallowed_special=(),
+            )
+            if len(query_tokens) > settings.RERANKER_QUERY_MAX_TOKENS:
+                rerank_query = self.encoder.decode(
+                    query_tokens[: settings.RERANKER_QUERY_MAX_TOKENS]
+                ).strip()
+            return reranker.rerank(rerank_query, candidates, settings.TOP_K)
+        return candidates
 
     def _rebuild_bm25_index(self) -> None:
         """Build the lexical index from exactly the chunks stored in Chroma."""

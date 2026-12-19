@@ -24,6 +24,12 @@ services:
       SEARCH_MODE: ${SEARCH_MODE:-simple}
       SEARCH_CANDIDATES: ${SEARCH_CANDIDATES:-20}
       RRF_K: ${RRF_K:-60}
+      RERANKER_ENABLED: ${RERANKER_ENABLED:-false}
+      RERANKER_MODEL_PATH: ${RERANKER_MODEL_PATH:-/app/models/reranker}
+      RERANKER_CANDIDATES: ${RERANKER_CANDIDATES:-20}
+      RERANKER_BATCH_SIZE: ${RERANKER_BATCH_SIZE:-8}
+      RERANKER_MAX_LENGTH: ${RERANKER_MAX_LENGTH:-512}
+      RERANKER_QUERY_MAX_TOKENS: ${RERANKER_QUERY_MAX_TOKENS:-128}
     ports:
       - "8000:8000"
     volumes:
@@ -31,5 +37,6 @@ services:
       - ./logs:/app/logs
       - ./chroma:/app/chroma
       - ./HISTORY.md:/app/HISTORY.md
+      - ./models:/app/models
     extra_hosts:
       - "host.docker.internal:host-gateway"
