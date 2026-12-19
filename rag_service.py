@@ -1,6 +1,8 @@
 """Document indexing, vector retrieval, and answer generation."""
 
+import csv
 import hashlib
+import io
 import logging
 import re
 import time
@@ -18,8 +20,10 @@ LOGGER = logging.getLogger(__name__)
 _TOKEN_PATTERN = re.compile(r"[а-яё]+|[a-z0-9]+")
 _RUSSIAN_TOKEN_PATTERN = re.compile(r"[а-яё]+")
 _RUSSIAN_STEMMER = SnowballStemmer("russian")
+_MAX_ANSWER_QUESTION_TOKENS = 1024
 SYSTEM_PROMPT = f"""Ты отвечаешь на вопросы только по переданному контексту документов.
 Пиши по-русски. Не добавляй сведения, которых нет в контексте.
+В таблицах сопоставляй значения с заголовками столбцов и используй строку «ИТОГО», если она есть.
 Если контекст не содержит ответа, ответь ровно: «{settings.NO_ANSWER}».
 Если ответ есть, в конце перечисли файлы-источники из контекста, не выдумывая имена файлов."""
 
@@ -56,7 +60,25 @@ class RagService:
                 continue
             relative_path = path.relative_to(settings.DOCS_DIR).as_posix()
             text = path.read_text(encoding="utf-8-sig")
-            for number, content in enumerate(self._chunk_text(text), start=0):
+            if path.suffix.lower() == ".csv":
+                lines = text.splitlines()
+                header_index = next(
+                    (
+                        index
+                        for index, line in enumerate(lines)
+                        if line.strip() and not line.lstrip().startswith("#")
+                    ),
+                    None,
+                )
+                if header_index is not None:
+                    header = lines[header_index]
+                    body = "\n".join(lines[:header_index] + lines[header_index + 1 :])
+                    file_chunks = self._chunk_text(body, prefix=header)
+                else:
+                    file_chunks = self._chunk_text(text)
+            else:
+                file_chunks = self._chunk_text(text)
+            for number, content in enumerate(file_chunks, start=0):
                 chunk_id = hashlib.sha256(f"{relative_path}:{number}".encode()).hexdigest()
                 content_hash = hashlib.sha256(content.encode()).hexdigest()
                 chunks.append((chunk_id, relative_path, content, content_hash))
@@ -100,79 +122,159 @@ class RagService:
         """Search each bounded query segment and generate a grounded answer."""
         deadline = time.monotonic() + settings.REQUEST_TIMEOUT_SECONDS
         query_parts = self._split_query(question)
+        answer_question = question
+        search_queries = query_parts
+        primary_limit = 0
+        if len(query_parts) > 1:
+            answer_question = self._focus_long_question(question)
+            search_focus = self._search_focus_question(answer_question)
+            search_queries = [search_focus, *query_parts]
+            primary_limit = max(1, settings.TOP_K // 2)
         matches_by_part = [
-            self._search(part, deadline) for part in query_parts
+            self._search(part, deadline) for part in search_queries
         ]
-        found = self._merge_matches(matches_by_part)
-        prompts: list[str] = []
-        answers: list[str] = []
-
-        for part in query_parts:
-            context = "\n\n".join(
-                f"[Файл: {item['file']}]\n{item['text']}" for item in found
-            )
-            user_prompt = (
-                f"Вопрос:\n{part}\n\nКонтекст документов:\n{context}\n\n"
-                "Ответь на вопрос только по этому контексту."
-            )
-            prompts.append(user_prompt)
-            if not found:
-                continue
-            response = self.client.chat.completions.create(
-                model=settings.LLM_MODEL,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=0,
-                max_tokens=settings.MAX_TOKENS,
-                extra_body={
-                    "think": False,
-                    "reasoning": {"effort": "none"},
-                },
-                timeout=self._remaining(deadline),
-            )
-            answer = (response.choices[0].message.content or "").strip()
-            if not answer:
-                raise ValueError("Модель вернула пустой ответ")
-            answers.append(answer)
-
-        if not answers or all(
-            answer.startswith(settings.NO_ANSWER) for answer in answers
-        ):
-            return settings.NO_ANSWER, query_parts, found, prompts
-        non_refusals = [
-            answer
-            for answer in answers
-            if not answer.startswith(settings.NO_ANSWER)
-        ]
-        unique_sources = list(dict.fromkeys(item["file"] for item in found))
-        answer = "\n\n".join(
-            re.sub(
-                r"\n*(?:источники|файлы-источники)\s*:\s*.*$",
-                "",
-                item,
-                flags=re.IGNORECASE | re.DOTALL,
-            ).strip()
-            for item in non_refusals
+        found = self._merge_matches(matches_by_part, primary_limit=primary_limit)
+        context = "\n\n".join(
+            f"[Файл: {item['file']}]\n{item['text']}" for item in found
         )
+        user_prompt = (
+            f"Вопрос:\n{answer_question}\n\nКонтекст документов:\n{context}\n\n"
+            "Ответь на вопрос только по этому контексту. Для таблиц используй заголовки "
+            "столбцов, чтобы определить значение нужного поля."
+        )
+        prompts = [user_prompt]
+        if not found:
+            return settings.NO_ANSWER, search_queries, found, prompts
+        response = self.client.chat.completions.create(
+            model=settings.LLM_MODEL,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0,
+            max_tokens=settings.MAX_TOKENS,
+            extra_body={
+                "think": False,
+                "reasoning": {"effort": "none"},
+            },
+            timeout=self._remaining(deadline),
+        )
+        answer = (response.choices[0].message.content or "").strip()
+        if not answer:
+            raise ValueError("Модель вернула пустой ответ")
+        if answer.startswith(settings.NO_ANSWER):
+            answer = self._extract_csv_answer(answer_question, found)
+            if not answer:
+                return settings.NO_ANSWER, search_queries, found, prompts
+        unique_sources = list(dict.fromkeys(item["file"] for item in found))
+        answer = re.sub(
+            r"\n*(?:источники|файлы-источники)\s*:\s*.*$",
+            "",
+            answer,
+            flags=re.IGNORECASE | re.DOTALL,
+        ).strip()
         answer += "\n\nИсточники:\n" + "\n".join(
             f"- {source}" for source in unique_sources
         )
-        return answer, query_parts, found, prompts
+        return answer, search_queries, found, prompts
 
-    def _chunk_text(self, text: str) -> list[str]:
+    @staticmethod
+    def _extract_csv_answer(
+        question: str, found: list[dict[str, Any]]
+    ) -> str | None:
+        years = set(re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", question))
+        if not years:
+            return None
+
+        normalized_question = question.lower().replace("ё", "е").replace("_", " ")
+        normalized_question = re.sub(r"[^а-яa-z0-9]+", " ", normalized_question)
+        question_terms = set(RagService._tokenize_bm25(question))
+        for item in found:
+            if not item.get("file", "").lower().endswith(".csv"):
+                continue
+            lines = item.get("text", "").splitlines()
+            header_index = next(
+                (
+                    index
+                    for index, line in enumerate(lines)
+                    if line.strip()
+                    and not line.lstrip().startswith("#")
+                    and "," in line
+                ),
+                None,
+            )
+            if header_index is None:
+                continue
+
+            headers = next(csv.reader([lines[header_index]]))
+            year_index = next(
+                (
+                    index
+                    for index, header in enumerate(headers)
+                    if set(RagService._tokenize_bm25(header)) & {"год", "year"}
+                ),
+                None,
+            )
+            if year_index is None:
+                continue
+
+            rows = [
+                row
+                for row in csv.reader(lines[header_index + 1 :])
+                if len(row) == len(headers) and row[year_index].strip() in years
+            ]
+            total_rows = [
+                row
+                for row in rows
+                if any(value.strip().lower() in {"итого", "total"} for value in row)
+            ]
+            if len(total_rows) == 1:
+                target_row = total_rows[0]
+            elif len(rows) == 1:
+                target_row = rows[0]
+            else:
+                continue
+
+            candidates = []
+            for index, header in enumerate(headers):
+                header_terms = set(RagService._tokenize_bm25(header))
+                if index == year_index or not header_terms.intersection(question_terms):
+                    continue
+                normalized_header = header.lower().replace("ё", "е").replace("_", " ")
+                normalized_header = re.sub(r"[^а-яa-z0-9]+", " ", normalized_header).strip()
+                exact_match = normalized_header in normalized_question
+                candidates.append((int(exact_match), len(header_terms & question_terms), index))
+            if not candidates:
+                continue
+
+            candidates.sort(reverse=True)
+            if len(candidates) > 1 and candidates[0][:2] == candidates[1][:2]:
+                continue
+            value = target_row[candidates[0][2]].strip()
+            if value:
+                return f"В {next(iter(years))} году значение столбца «{headers[candidates[0][2]]}» — {value}."
+        return None
+
+    def _chunk_text(self, text: str, prefix: str = "") -> list[str]:
         tokens = self.encoder.encode(text, disallowed_special=())
         if not tokens:
             return []
-        step = settings.CHUNK_SIZE - settings.CHUNK_OVERLAP
+        prefix_text = f"{prefix.rstrip()}\n" if prefix else ""
+        prefix_tokens = self.encoder.encode(prefix_text, disallowed_special=())
+        chunk_size = settings.CHUNK_SIZE - len(prefix_tokens)
+        step = chunk_size - settings.CHUNK_OVERLAP
+        if step <= 0:
+            raise ValueError("CSV-заголовок не помещается в размер чанка")
         chunks = []
         start = 0
         while start < len(tokens):
-            chunk = self.encoder.decode(tokens[start : start + settings.CHUNK_SIZE]).strip()
+            chunk = (
+                prefix_text
+                + self.encoder.decode(tokens[start : start + chunk_size]).strip()
+            ).strip()
             if chunk:
                 chunks.append(chunk)
-            if start + settings.CHUNK_SIZE >= len(tokens):
+            if start + chunk_size >= len(tokens):
                 break
             start += step
         return chunks
@@ -192,6 +294,28 @@ class RagService:
                 break
             start += step
         return parts
+
+    def _focus_long_question(self, question: str) -> str:
+        """Keep the request, not its oversized attached text, in the answer prompt."""
+        first_paragraph = question.split("\n\n", maxsplit=1)[0].strip()
+        focus = first_paragraph
+        tokens = self.encoder.encode(focus, disallowed_special=())
+        if len(tokens) > _MAX_ANSWER_QUESTION_TOKENS:
+            question_mark = re.search(r"[?？]", focus)
+            if question_mark:
+                focus = focus[: question_mark.end()].strip()
+                tokens = self.encoder.encode(focus, disallowed_special=())
+            if len(tokens) > _MAX_ANSWER_QUESTION_TOKENS:
+                focus = self.encoder.decode(tokens[:_MAX_ANSWER_QUESTION_TOKENS]).strip()
+        return focus
+
+    @staticmethod
+    def _search_focus_question(question: str) -> str:
+        question_mark = re.search(r"[?？]", question)
+        if not question_mark:
+            return question
+        sentences = re.split(r"(?<=[.!?])\s+", question[: question_mark.end()].strip())
+        return sentences[-1]
 
     def _embed(self, texts: list[str], timeout: float) -> list[list[float]]:
         response = self.client.embeddings.create(
@@ -325,7 +449,27 @@ class RagService:
     @staticmethod
     def _merge_matches(
         matches_by_part: list[list[dict[str, Any]]],
+        primary_limit: int = 0,
     ) -> list[dict[str, Any]]:
+        if primary_limit and matches_by_part:
+            primary = matches_by_part[0]
+            supplementary = RagService._merge_matches(matches_by_part[1:])
+            selected = primary[:primary_limit]
+            seen = {match["id"] for match in selected}
+            for match in supplementary:
+                if match["id"] not in seen:
+                    selected.append(match)
+                    seen.add(match["id"])
+                if len(selected) >= settings.TOP_K:
+                    break
+            for match in primary[primary_limit:]:
+                if match["id"] not in seen:
+                    selected.append(match)
+                    seen.add(match["id"])
+                if len(selected) >= settings.TOP_K:
+                    break
+            return selected[: settings.TOP_K]
+
         best_by_chunk: dict[str, dict[str, Any]] = {}
         for matches in matches_by_part:
             for match in matches:

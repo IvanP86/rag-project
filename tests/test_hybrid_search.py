@@ -2,6 +2,8 @@
 
 import unittest
 
+import tiktoken
+
 from rag_service import RagService
 
 
@@ -38,6 +40,79 @@ class HybridSearchTests(unittest.TestCase):
         self.assertEqual(
             tokenize("Наблюдения наблюдателями ёлка Qwen-3 2022"),
             tokenize("Наблюдений наблюдателя елка qwen 3 2022"),
+        )
+
+    def test_long_question_focus_excludes_attached_text_from_answer_prompt(self) -> None:
+        service = RagService.__new__(RagService)
+        service.encoder = tiktoken.get_encoding("cl100k_base")
+        question = (
+            "Сколько ночей было отработано на Отрезке-3М в 2016 году? "
+            "Дневник прилагаю.\n\n"
+            + "Погодные записи за 2023 год.\n" * 1000
+        )
+
+        focus = service._focus_long_question(question)
+
+        self.assertIn("Сколько ночей", focus)
+        self.assertIn("Дневник прилагаю", focus)
+        self.assertNotIn("Погодные записи", focus)
+
+    def test_long_search_focus_stops_at_question_mark(self) -> None:
+        focus = RagService._search_focus_question(
+            "Здравствуйте! Вопрос к институту такой. "
+            "Сколько ночей было отработано? Дневник прилагаю."
+        )
+
+        self.assertEqual(focus, "Сколько ночей было отработано?")
+
+    def test_csv_chunks_repeat_the_header(self) -> None:
+        service = RagService.__new__(RagService)
+        service.encoder = tiktoken.get_encoding("cl100k_base")
+        body = "\n".join(f"2016,месяц{index},15,10" for index in range(300))
+
+        chunks = service._chunk_text(body, prefix="год,месяц,запланировано,отработано")
+
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(
+            all(
+                chunk.startswith("год,месяц,запланировано,отработано\n")
+                for chunk in chunks
+            )
+        )
+
+    def test_long_query_merge_reserves_primary_question_results(self) -> None:
+        primary = [{"id": "answer", "file": "facts.csv", "text": "answer", "score": 0.02}]
+        supplementary = [
+            {"id": f"noise-{index}", "file": "noise.md", "text": "noise", "score": 0.9}
+            for index in range(8)
+        ]
+
+        results = RagService._merge_matches(
+            [primary, supplementary],
+            primary_limit=1,
+        )
+
+        self.assertEqual(results[0]["id"], "answer")
+
+    def test_csv_answer_extraction_uses_matching_year_and_column(self) -> None:
+        found = [
+            {
+                "file": "observations.csv",
+                "text": (
+                    "год,месяц,запланировано_ночей,отработано\n"
+                    "2016,ИТОГО,262,205\n"
+                ),
+            }
+        ]
+
+        answer = RagService._extract_csv_answer(
+            "Сколько ночей было отработано на телескопе в 2016 году?",
+            found,
+        )
+
+        self.assertEqual(
+            answer,
+            "В 2016 году значение столбца «отработано» — 205.",
         )
 
 
