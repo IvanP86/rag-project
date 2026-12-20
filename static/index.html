@@ -135,6 +135,7 @@
       <label for="search-mode">Режим поиска</label>
       <select id="search-mode" name="search-mode">
         <option value="simple">Простой — векторный поиск</option>
+        <option value="bm25">Лексический — только BM25</option>
         <option value="hybrid">Гибридный — векторный + BM25</option>
         <option value="hybrid_rerank">Гибридный — с реранкером</option>
       </select>
@@ -166,6 +167,7 @@
 
     const modeDescriptions = {
       simple: "Ищет фрагменты только векторным поиском.",
+      bm25: "Ищет фрагменты только по текстовым совпадениям BM25, без векторного поиска.",
       hybrid: "Объединяет векторный поиск и BM25 без реранкера.",
       hybrid_rerank: "Объединяет векторный поиск и BM25, затем ранжирует кандидаты реранкером.",
     };

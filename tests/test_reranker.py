@@ -108,10 +108,13 @@ class CrossEncoderRerankerTests(unittest.TestCase):
         selected_modes = []
         service._search = lambda query, deadline, mode: selected_modes.append(mode) or []
 
-        for mode in ("simple", "hybrid", "hybrid_rerank"):
+        for mode in ("simple", "bm25", "hybrid", "hybrid_rerank"):
             service.answer("Question?", mode)
 
-        self.assertEqual(selected_modes, ["simple", "hybrid", "hybrid_rerank"])
+        self.assertEqual(
+            selected_modes,
+            ["simple", "bm25", "hybrid", "hybrid_rerank"],
+        )
 
 
 if __name__ == "__main__":

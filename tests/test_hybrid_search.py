@@ -1,6 +1,8 @@
 """Unit tests for hybrid retrieval helpers."""
 
+import time
 import unittest
+from unittest.mock import Mock, patch
 
 import tiktoken
 
@@ -8,6 +10,21 @@ from rag_service import RagService
 
 
 class HybridSearchTests(unittest.TestCase):
+    def test_bm25_search_skips_vector_embedding_and_query(self) -> None:
+        service = RagService.__new__(RagService)
+        service.collection = Mock()
+        service._embed = Mock(side_effect=AssertionError("unexpected embedding"))
+        expected = [{"id": "bm25", "file": "facts.md", "text": "fact", "score": 1.0}]
+        service._bm25_candidates = Mock(return_value=expected)
+
+        with patch("settings.TOP_K", 3):
+            results = service._search("question", time.monotonic() + 30, "bm25")
+
+        self.assertEqual(results, expected)
+        service._bm25_candidates.assert_called_once_with("question", 3)
+        service._embed.assert_not_called()
+        service.collection.query.assert_not_called()
+
     def test_rrf_combines_ranks_and_deduplicates_by_chunk_id(self) -> None:
         vector = [
             {"id": "a", "file": "a.md", "text": "A", "score": 0.9},

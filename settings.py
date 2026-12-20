@@ -34,8 +34,9 @@ QUERY_OVERLAP = int(os.getenv("QUERY_OVERLAP", "128"))
 EMBED_BATCH_SIZE = int(os.getenv("EMBED_BATCH_SIZE", "32"))
 REQUEST_TIMEOUT_SECONDS = int(os.getenv("REQUEST_TIMEOUT_SECONDS", "295"))
 INDEX_TIMEOUT_SECONDS = int(os.getenv("INDEX_TIMEOUT_SECONDS", "600"))
-SEARCH_MODE = os.getenv("SEARCH_MODE", "simple").strip().lower()
-SEARCH_MODES = ("simple", "hybrid", "hybrid_rerank")
+CONFIGURABLE_SEARCH_MODES = ("simple", "bm25", "hybrid")
+SEARCH_MODE = os.getenv("SEARCH_MODE", "hybrid").strip().lower()
+SEARCH_MODES = (*CONFIGURABLE_SEARCH_MODES, "hybrid_rerank")
 SEARCH_CANDIDATES = int(os.getenv("SEARCH_CANDIDATES", "20"))
 RRF_K = int(os.getenv("RRF_K", "60"))
 RERANKER_ENABLED = _env_bool("RERANKER_ENABLED", False)
@@ -57,8 +58,11 @@ def validate_settings() -> None:
     ]
     if missing:
         raise ValueError(f"Заполните обязательные переменные окружения: {', '.join(missing)}")
-    if SEARCH_MODE not in {"simple", "hybrid"}:
-        raise ValueError("SEARCH_MODE должен быть simple или hybrid")
+    if SEARCH_MODE not in CONFIGURABLE_SEARCH_MODES:
+        raise ValueError(
+            "SEARCH_MODE должен быть одним из: "
+            + ", ".join(CONFIGURABLE_SEARCH_MODES)
+        )
     if CHUNK_SIZE <= 0 or CHUNK_OVERLAP < 0 or CHUNK_OVERLAP >= CHUNK_SIZE:
         raise ValueError("CHUNK_SIZE должен быть больше CHUNK_OVERLAP, а CHUNK_OVERLAP неотрицателен")
     if (

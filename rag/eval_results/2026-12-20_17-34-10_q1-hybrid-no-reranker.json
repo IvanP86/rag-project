@@ -1,0 +1,35 @@
+{
+  "name": "q1-hybrid-no-reranker",
+  "date": "2026-12-20 17:34",
+  "model": "qwen3.5:4b-q8_0",
+  "baseline": false,
+  "questions": "questions.jsonl",
+  "settings": {
+    "search_mode": "hybrid",
+    "top_k": 5,
+    "chunk_size": 384,
+    "chunk_overlap": 64,
+    "rrf_k": 60,
+    "reranker_used": false
+  },
+  "summary": {
+    "correct": 100,
+    "search": 100,
+    "seconds": 47.6,
+    "tokens": null
+  },
+  "rows": [
+    {
+      "id": "Q1",
+      "type": "S",
+      "ok": true,
+      "search": 1.0,
+      "seconds": 47.6,
+      "question": "Кто и когда основал Институт плоской космологии?",
+      "expected": "Аркадий Никанорович Квадратов, 12 марта 1889 г., Нижний Отрезок",
+      "answer": "Институт плоской космологии основал **Аркадий Никанорович Квадратов** **12 марта 1889 года**.\n\n*   **Автор/Основатель:** Аркадий Никанорович Квадратов (источник: [03_istoriya/istoriya_instituta.md], раздел «Глава 1. Дом на Перпендикулярной»; [04_persony/kvadratov_arkadiy_nikanorovich.md], раздел «Институт»; [07_dannye/hronologiya.csv], строка с датой 1889-03-12).\n*   **Дата основания:** 12 марта 1889 года (источник: [01_obzor/chastye_voprosy.md], раздел «Общие вопросы»; [07_dannye/hronologiya.csv], строка с датой 1889-03-12).\n*   **Место основания:** Нижний Отрезок, ул. Перпендикулярная, 1 (источник: [01_obzor/chastye_voprosy.md], раздел «Общие вопросы»; [07_dannye/hronologiya.csv], строка с датой 1889-03-12).\n\n**\n\nИсточники:\n- 03_istoriya/istoriya_instituta.md\n- 01_obzor/chastye_voprosy.md\n- 04_persony/kvadratov_arkadiy_nikanorovich.md\n- 07_dannye/hronologiya.csv\n- 01_obzor/vvedenie_v_ploskuyu_kosmologiyu.md",
+      "logged": true,
+      "error": null
+    }
+  ]
+}

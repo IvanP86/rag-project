@@ -60,7 +60,7 @@ def main():
     parser.add_argument("--only", help="только эти вопросы: Q1,Q5")
     parser.add_argument("--questions", type=Path, default=ROOT / "questions.jsonl")
     parser.add_argument("--docs", type=Path, default=ROOT / "docs")
-    parser.add_argument("--log", type=Path, default=ROOT / "logs/queries.jsonl")
+    parser.add_argument("--log", type=Path, default=ROOT.parent / "logs" / "queries.jsonl")
     parser.add_argument("--out", type=Path, default=ROOT / "eval_results")
     parser.add_argument("--url", default="http://localhost:8000/ask")
     parser.add_argument("--ollama", default="http://localhost:11434")

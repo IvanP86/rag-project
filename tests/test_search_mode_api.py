@@ -55,6 +55,17 @@ class SearchModeApiTests(unittest.TestCase):
         self.assertEqual(response.body, b"answer")
         self.assertTrue(response.headers["content-type"].startswith("text/plain"))
 
+    def test_ask_passes_bm25_mode(self) -> None:
+        with patch("main._record_request"):
+            response = ask(
+                self.request("POST", "/ask"),
+                "Question?",
+                "bm25",
+            )
+
+        self.assertEqual(self.service.calls, [("Question?", "bm25")])
+        self.assertEqual(response.body, b"answer")
+
     def test_ask_rejects_reranker_when_unavailable(self) -> None:
         self.service.reranker_available = False
         response = ask(
